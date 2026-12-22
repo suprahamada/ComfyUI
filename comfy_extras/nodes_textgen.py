@@ -58,7 +58,7 @@ class TextGenerateV2(io.ComfyNode):
                     io.Int.Input("top_k", default=64, min=0, max=1000),
                     io.Float.Input("top_p", default=0.95, min=0.0, max=1.0, step=0.01),
                     io.Float.Input("min_p", default=0.05, min=0.0, max=1.0, step=0.01),
-                    io.Float.Input("repetition_penalty", default=1.05, min=0.0, max=5.0, step=0.01),
+                    io.Float.Input("repetition_penalty", default=1.05, min=0.01, max=5.0, step=0.01),
                     io.Float.Input("presence_penalty", default=0.0, min=0.0, max=5.0, step=0.01),
                     io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff),
                 ]
@@ -84,7 +84,7 @@ class TextGenerateV2(io.ComfyNode):
                 io.DynamicCombo.Input("sampling_mode", options=sampling_options, display_name="Sampling Mode"),
                 io.Boolean.Input("thinking", optional=True, default=False, tooltip="Operate in thinking mode if the model supports it."),
                 io.Boolean.Input("use_default_template", optional=True, default=True, tooltip="Use the built in system prompt/template if the model has one.", advanced=True),
-                io.Combo.Input("mtp", options=["auto", "off", "dflash8", "dflash16", "dflash auto", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding. auto uses adaptive native MTP when available. dflash8 and dflash16 fix the bundled DFlash verification width; dflash auto adapts between them. off uses ordinary generation. Sampled output differs from ordinary generation for the same seed."),
+                io.Combo.Input("mtp", options=["auto", "off", "dflash8", "dflash16", "dflash auto", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding. auto prefers adaptive native MTP, otherwise adaptive bundled DFlash when available. dflash8 and dflash16 fix the bundled DFlash verification width; dflash auto adapts between them. off uses ordinary generation. Sampled output differs from ordinary generation for the same seed."),
                 io.String.Input("system_prompt", force_input=True, optional=True, tooltip="Replaces the system prompt in the model's chat template. Ignored when the default template is not used."),
                 io.ModelState.Input("model_state", optional=True, tooltip="Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."),
             ],
@@ -106,13 +106,28 @@ class TextGenerateV2(io.ComfyNode):
         audios = [a for a in (audios or {}).values() if a is not None]
 
         # the system prompt opens a conversation; later turns continue it
-        if not use_default_template or (model_state is not None and model_state.metadata):
+        is_continuation = model_state is not None and bool(model_state.metadata)
+        if not use_default_template or is_continuation:
             system_prompt = ""
         state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
         dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
         if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
             comfy.model_management.register_ephemeral_model(state)
-        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
+        tokens = clip.tokenize(
+            prompt,
+            image=image,
+            images=images,
+            skip_template=not use_default_template,
+            min_length=1,
+            thinking=thinking,
+            video=video,
+            videos=videos,
+            audio=audio,
+            audios=audios,
+            system_prompt=system_prompt,
+            is_continuation=is_continuation,
+            continuation_pending=state.metadata.get("pending") if is_continuation else None,
+        )
 
         # Get sampling parameters from dynamic combo
         do_sample = sampling_mode.get("sampling_mode") == "on"

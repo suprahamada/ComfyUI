@@ -84,6 +84,7 @@ import comfy.text_encoders.anima
 import comfy.text_encoders.ace15
 import comfy.text_encoders.longcat_image
 import comfy.text_encoders.qwen35
+import comfy.text_encoders.qwen4
 import comfy.text_encoders.qwen3vl
 import comfy.text_encoders.wevisone
 import comfy.text_encoders.minimax
@@ -94,6 +95,7 @@ import comfy.ldm.minimax.audio_vae
 import comfy.text_encoders.boogu
 import comfy.text_encoders.ernie
 import comfy.text_encoders.gemma4
+import comfy.text_encoders.muse_glimmer
 import comfy.text_encoders.cogvideo
 import comfy.text_encoders.sa3
 import comfy.text_encoders.gpt_oss
@@ -278,7 +280,7 @@ class CLIP:
         model_management.archive_model_dtypes(self.cond_stage_model)
 
         self.tokenizer = tokenizer(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data)
-        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if k.endswith("_tokenizer_json") and isinstance(v, str)}
+        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if (k.endswith("_tokenizer_json") or k == "qwen4_config_json") and isinstance(v, str)}
         te_disable_dynamic = disable_dynamic or getattr(self.cond_stage_model, "disable_offload", False)
         ModelPatcher = comfy.model_patcher.ModelPatcher if te_disable_dynamic else comfy.model_patcher.CoreModelPatcher
         self.patcher = ModelPatcher(self.cond_stage_model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(state_dict))
@@ -446,10 +448,10 @@ class CLIP:
         return self.encode_from_tokens(tokens)
 
     def load_sd(self, sd, full_model=False):
+        can_assign = self.patcher.is_dynamic()
         if full_model:
-            return self.cond_stage_model.load_state_dict(sd, strict=False, assign=self.patcher.is_dynamic())
+            return self.cond_stage_model.load_state_dict(sd, strict=False, assign=can_assign)
         else:
-            can_assign = self.patcher.is_dynamic()
             self.cond_stage_model.can_assign_sd = can_assign
 
             # The CLIP models are a pretty complex web of wrappers and its
@@ -1762,6 +1764,7 @@ class CLIPType(Enum):
     MOSS_IMAGE = 38
     FIBO2 = 39
     PAN2 = 40
+    QWEN4 = 41
 
 
 
@@ -1777,9 +1780,9 @@ def load_clip(ckpt_paths, embedding_directory=None, clip_type=CLIPType.STABLE_DI
         if model_options.get("custom_operations", None) is None:
             sd, metadata = comfy.utils.convert_old_quants(sd, model_prefix="", metadata=metadata)
         for k, v in (metadata or {}).items():
-            if k.endswith("_tokenizer_json"):
+            if k.endswith("_tokenizer_json") or k == "qwen4_config_json":
                 if k in tokenizer_data and tokenizer_data[k] != v:
-                    raise ValueError("Conflicting embedded tokenizer: {}".format(k))
+                    raise ValueError("Conflicting embedded metadata: {}".format(k))
                 tokenizer_data[k] = v
         clip_data.append(sd)
     clip = load_text_encoder_state_dicts(clip_data, embedding_directory=embedding_directory, clip_type=clip_type, model_options=model_options, disable_dynamic=disable_dynamic, tokenizer_data=tokenizer_data)
@@ -1829,6 +1832,8 @@ class TEModel(Enum):
     WEVISONE_2B = 39
     WEVISONE_4B = 40
     QWEN3VL_2B = 41
+    MUSE_GLIMMER_30B = 42
+    QWEN4 = 43
 
 
 def detect_te_model(sd):
@@ -1857,6 +1862,8 @@ def detect_te_model(sd):
         return TEModel.T5_BASE
     if "model.encoder.layers.0.pre_self_attn_layernorm.weight" in sd:
         return TEModel.T5_GEMMA
+    if comfy.text_encoders.muse_glimmer.is_muse_state_dict(sd):
+        return TEModel.MUSE_GLIMMER_30B
     if 'model.layers.0.post_feedforward_layernorm.weight' in sd:
         if 'model.layers.59.self_attn.q_norm.weight' in sd:
             return TEModel.GEMMA_4_31B
@@ -1884,6 +1891,21 @@ def detect_te_model(sd):
             return TEModel.QWEN25_3B
         if weight.shape[0] == 512:
             return TEModel.QWEN25_7B
+    qwen4_prefix = (
+        "model.language_model."
+        if "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight" in sd
+        else ("model." if "model.layers.0.attn_hyper_connection.hc_norm.weight" in sd else None)
+    )
+    if qwen4_prefix is not None:
+        if (
+            f"{qwen4_prefix}layers.0.linear_attn.A_log" in sd
+            or f"{qwen4_prefix}layers.0.self_attn.indexer.index_qk_proj.weight" in sd
+        ):
+            return TEModel.QWEN4
+        raise ValueError(
+            "Unsupported or incomplete Qwen4 checkpoint: found hyper-connection weights without "
+            "recognized Qwen4 linear_attn or QSA indexer layers."
+        )
     if "model.language_model.layers.0.linear_attn.A_log" in sd and "model.language_model.layers.0.input_layernorm.weight" in sd:
         weight = sd['model.language_model.layers.0.input_layernorm.weight']
         if weight.shape[0] == 1024:
@@ -1953,6 +1975,8 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         pass
 
     for i in range(len(clip_data)):
+        if comfy.text_encoders.muse_glimmer.is_muse_state_dict(clip_data[i]):
+            clip_data[i] = comfy.text_encoders.muse_glimmer.normalize_state_dict(clip_data[i])
         if "transformer.resblocks.0.ln_1.weight" in clip_data[i]:
             clip_data[i] = comfy.utils.clip_text_transformers_convert(clip_data[i], "", "")
         else:
@@ -1984,6 +2008,11 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             clip_target.clip = comfy.text_encoders.sensenova.SenseNovaTextEncoder
             clip_target.tokenizer = comfy.text_encoders.sensenova.SenseNovaTokenizer
             clip_target.params = comfy.text_encoders.sensenova.clip_parameters(clip_data[0])
+        elif te_model == TEModel.MUSE_GLIMMER_30B:
+            tokenizer_data["tokenizer_json"] = clip_data[0].pop("tokenizer_json", tokenizer_data.get("tokenizer_json"))
+            config = comfy.text_encoders.muse_glimmer.checkpoint_config(clip_data[0])
+            clip_target.clip = comfy.text_encoders.muse_glimmer.muse_glimmer_te(**llama_detect(clip_data), config=config, dflash_config=clip_data[0].get("dflash.config"))
+            clip_target.tokenizer = comfy.text_encoders.muse_glimmer.MuseGlimmerTokenizer
         elif te_model == TEModel.CLIP_G:
             if clip_type == CLIPType.STABLE_CASCADE:
                 clip_target.clip = sdxl_clip.StableCascadeClipModel
@@ -2129,6 +2158,24 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         elif te_model == TEModel.JINA_CLIP_2:
             clip_target.clip = comfy.text_encoders.jina_clip_2.JinaClip2TextModelWrapper
             clip_target.tokenizer = comfy.text_encoders.jina_clip_2.JinaClip2TokenizerWrapper
+        elif te_model == TEModel.QWEN4:
+            clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {
+                "model.language_model.": "model.",
+                "model.visual.": "visual.",
+                "lm_head.": "model.lm_head.",
+                "model.mtp.": "mtp.",
+            })
+            clip_data[0] = comfy.text_encoders.qwen4.normalize_state_dict(clip_data[0])
+            qwen4_cfg = comfy.text_encoders.qwen4.detect_qwen4_config(
+                clip_data[0],
+                config_json=tokenizer_data.get("qwen4_config_json"),
+            )
+            clip_target.clip = comfy.text_encoders.qwen4.te(
+                **comfy.text_encoders.qwen4.qwen4_detect(clip_data[0]),
+                config_dict=qwen4_cfg,
+                tokenizer_json=tokenizer_data.get("qwen4_tokenizer_json"),
+            )
+            clip_target.tokenizer = comfy.text_encoders.qwen4.tokenizer(config_dict=qwen4_cfg)
         elif te_model in (TEModel.QWEN35_08B, TEModel.QWEN35_2B, TEModel.QWEN35_4B, TEModel.QWEN35_9B, TEModel.QWEN35_27B):
             clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
             if clip_type == CLIPType.MOSS_IMAGE and te_model == TEModel.QWEN35_9B:  # MOSS-Image: stock Qwen3.5-9B, last hidden state, open think block.
