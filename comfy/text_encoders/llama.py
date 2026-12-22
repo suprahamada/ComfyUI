@@ -33,6 +33,65 @@ def get_graph_owner(module, graph_owners):
     return owner
 
 
+class VerifyTree:
+    """Verification rows and their root-to-row attention paths."""
+
+    def __init__(self, spec, capacity, device):
+        self.device = device
+        self.rows = capacity
+        self.mask = self.positions = None
+        self.update(spec)
+
+    def update(self, spec):
+        # Equal-row topology changes retain the addresses captured by CUDA graphs.
+        self.parent, self.children, self.depth = [], [], []
+
+        def add(node, parent):
+            r = len(self.parent)
+            self.parent.append(parent)
+            self.children.append([])
+            self.depth.append(0 if parent < 0 else self.depth[parent] + 1)
+            if parent >= 0:
+                self.children[parent].append(r)
+            for child in node:
+                add(child, r)
+
+        add(spec, -1)
+        count = len(self.parent)
+        self.chain = 0
+        while self.children[self.chain]:
+            self.chain = self.children[self.chain][0]
+        self.fanout = max(len(c) for c in self.children)
+        self.parent.extend([-1] * (self.rows - count))
+        self.children.extend([] for _ in range(self.rows - count))
+        self.depth.extend([0] * (self.rows - count))
+        # Bit t of row r's mask lets it attend row t.
+        mask = []
+        for r in range(self.rows):
+            bits, a = 0, r
+            while a >= 0:
+                bits |= 1 << a
+                a = self.parent[a]
+            mask.append(bits)
+        mask = torch.tensor(mask, dtype=torch.int32, device=self.device)
+        if self.mask is None:
+            self.mask = mask
+        else:
+            self.mask.copy_(mask)
+        # Deferred DeltaNet commits a chain row (bit 5) after its child leaves.
+        prog = []
+        for r in range(self.chain + 1):
+            prog.append(r | (32 if self.children[r] else 0))
+            prog.extend(self.children[r][1:])
+        sm = comfy_kitchen.gated_delta_slot_max
+        self.ctl = torch.tensor(self.parent + [-1] * (sm - self.rows) + prog + list(range(count, sm)), dtype=torch.int32)
+        positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
+        if self.positions is None:
+            self.positions = positions
+        else:
+            self.positions.copy_(positions)
+
+
 @dataclass
 class FixedKV:
     key: torch.Tensor
@@ -41,6 +100,41 @@ class FixedKV:
     position: torch.Tensor
     seqlen: torch.Tensor
     storage: Any = field(default=None, init=False)
+    # [B, capacity, kv heads, D] interleaves the heads its decode kernel reads: not ring-listed
+    prefetch_credit = None
+
+    def _live_tensor(self, name, device=None):
+        """Return the resident tensor backing `name` on `device` (handles DynamicVRAM KVCacheModel).
+
+        For VBAR/cast-backed `WritableWeight` slots, requires non-None `_v_weight`, valid VBAR
+        residency (`_v_signature is not None`), non-meta storage, and matching execution `device`
+        when provided. Returns `None` if paged out, uninitialized, or on the wrong device.
+        """
+        expected = device if isinstance(device, torch.device) else (None if device is None else torch.device(device))
+        if expected is not None and expected.type == "cuda" and expected.index is None:
+            expected = torch.device("cuda", torch.cuda.current_device())
+        if self.storage is not None and name in self.storage:
+            slot = self.storage[name]
+            tensor = getattr(slot, "_v_weight", None)
+            if tensor is not None:
+                # Writable VBAR pageout / set_dirty clears _v_signature while retaining _v_weight.
+                if (hasattr(slot, "_v") or getattr(slot, "comfy_cast_weights", False)) and getattr(slot, "_v_signature", None) is None:
+                    return None
+            elif not getattr(slot, "comfy_cast_weights", False):
+                tensor = getattr(slot, "weight", None)
+            else:
+                return None
+        else:
+            tensor = getattr(self, name, None)
+        if tensor is None or tensor.device.type == "meta":
+            return None
+        if expected is not None:
+            tdev = tensor.device
+            if tdev.type == "cuda" and tdev.index is None:
+                tdev = torch.device("cuda", torch.cuda.current_device())
+            if tdev != expected:
+                return None
+        return tensor
 
     def state_tensors(self):
         return {"key": (self, "key"), "value": (self, "value")}
@@ -79,9 +173,56 @@ class FixedKV:
         # drop the rejected verify tail; stale slots and bias are overwritten by the next write/prepare
         self.index -= discard
 
+def _kv_tensor_layout_supported(t, rows):
+    """Return True iff `t` is a 4D KV tensor with packed per-(batch, head) `rows` storage."""
+    return (
+        t.ndim == 4
+        and rows >= 0
+        and t.shape[2] >= rows
+        and t.stride(0) >= 0
+        and t.stride(1) >= 0
+        and t.stride(3) == 1
+        and (rows <= 1 or t.stride(2) == t.shape[3])
+    )
+
+
+def _kv_pair_layout_supported(key, value, rows):
+    return (
+        _kv_tensor_layout_supported(key, rows)
+        and _kv_tensor_layout_supported(value, rows)
+        and key.shape[3] * key.element_size() == value.shape[3] * value.element_size()
+    )
+
+
+def _kv_head_regions(key, value, row_bytes, rows=None):
+    """Compute per-(batch, head) KV byte addresses via integer strides (0 tensor view allocations)."""
+    if key.ndim != 4 or value.ndim != 4:
+        return None
+    row_count = key.shape[2] if rows is None else rows
+    if not _kv_pair_layout_supported(key, value, row_count):
+        return None
+    if row_bytes < 0 or row_bytes > row_count * key.shape[3] * key.element_size():
+        return None
+    regions = []
+    for t in (key, value):
+        base = t.data_ptr()
+        elem = t.element_size()
+        s0 = t.stride(0) * elem
+        s1 = t.stride(1) * elem
+        n0, n1 = t.shape[0], t.shape[1]
+        for b in range(n0):
+            b_off = base + b * s0
+            for h in range(n1):
+                regions.append((b_off + h * s1, row_bytes))
+    return regions
+
+
 @dataclass
 class FixedKVState(FixedKV):
     tracker: dict = None
+
+    def set_verification_tree(self, tree):
+        self.tracker["tree"] = tree
 
     def restore_state(self, state):
         super().restore_state(state)
@@ -94,7 +235,10 @@ class FixedKVState(FixedKV):
         self.tracker["step"] = (self.index, num_tokens, tree)
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         # A tree verify attends the committed prefix, then folds in its own rows.
-        self.seqlen.fill_(self.index if tree is not None else self.index + num_tokens)
+        self.seqlen.fill_(self.index if tree is not None else self._attention_length(num_tokens))
+
+    def _attention_length(self, num_tokens):
+        return self.index + num_tokens
 
     def commit_path(self, base, path):
         # the accepted tree rows path[1:] become tokens base + 1, ...; a row never sits above its
@@ -115,6 +259,39 @@ class FixedKVState(FixedKV):
 
 class FixedKVCache(FixedKVState):
     # [B, kv heads, capacity, D] storage with shared decode position state.
+    # the GQA decode kernel credits the prefetch ring for the live rows of each (batch, kv head)
+    prefetch_credit = "kv"
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) KV descriptor metadata `(key_ptr, val_ptr, num_regions, row_bytes, strides, meta)`."""
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        tree = self.tracker["tree"]
+        rows = self.index if tree is not None and seq_len == tree.rows else self.index + seq_len
+        rows = min(rows, key.shape[2])
+        if not _kv_pair_layout_supported(key, value, rows):
+            return None
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        nreg = key.shape[0] * key.shape[1] + value.shape[0] * value.shape[1]
+        return (
+            key.data_ptr(), value.data_ptr(), nreg, row_bytes,
+            (key.stride(), value.stride()),
+            (key.shape, value.shape, key.dtype, value.dtype),
+        )
+
+    def prefetch_regions(self, seq_len, device=None):
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        tree = self.tracker["tree"]
+        rows = self.index if tree is not None and seq_len == tree.rows else self.index + seq_len
+        rows = min(rows, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        return _kv_head_regions(key, value, row_bytes, rows=rows)
+
     @classmethod
     def zeros(cls, batch, kv_heads, capacity, head_dim, device, dtype, shared):
         # zero-init: decode attends full capacity with masked tails, 0*0 stays finite
@@ -133,6 +310,9 @@ class FixedKVCache(FixedKVState):
         self.key.index_copy_(2, position, xk)
         self.value.index_copy_(2, position, xv)
 
+    def can_write_in_place(self, seq_len):
+        return self.index + seq_len <= self.key.shape[2]
+
     def attend(self, xq, xk, xv):
         tree = self.tracker["tree"]
         if tree is not None:
@@ -141,16 +321,45 @@ class FixedKVCache(FixedKVState):
             return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, tree.mask, torch.empty_like(out))
         return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
 
-    def mask(self, seq):
-        # additive [B, 1, seq, capacity] mask with attend()'s visibility, for a generic attention over the
+    def _mask_visible(self, seq):
+        # [B, 1, seq, capacity] visibility for generic attention over the
         # whole cache: a chain row sees slots up to its own, a tree row the prefix plus its ancestors and itself
-        rel = torch.arange(self.key.shape[2], device=self.key.device) - self.seqlen.view(-1, 1, 1, 1)
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
         tree = self.tracker["tree"]
         if tree is not None:
             visible = (rel < 0) | ((rel < seq) & ((tree.mask.view(seq, 1) >> rel.clamp(0, seq - 1)) & 1).bool())
         else:
-            visible = rel < torch.arange(1 - seq, 1, device=self.key.device).view(seq, 1)
-        return torch.zeros(visible.shape, device=self.key.device, dtype=self.key.dtype).masked_fill_(~visible, float("-inf"))
+            visible = rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+        return visible
+
+    def mask(self, seq, out=None):
+        visible = self._mask_visible(seq)
+        if out is None:
+            out = torch.empty(visible.shape, device=self.position.device, dtype=self.key.dtype)
+        return out.zero_().masked_fill_(~visible, float("-inf"))
+
+    def prepare_mask(self, seq, dtype):
+        # Eager preparation keeps one stable mask per geometry/width for graphed layers.
+        t = self.tracker
+        previous = t.get("mask_step")
+        if previous is not None and previous[0] is t["step"] and previous[1] == dtype:
+            return
+        masks = t.setdefault("masks", {})
+        key = (seq, dtype)
+        if "slots" not in t or key not in masks:
+            with comfy.model_prefetch.pause_malloc_graph():
+                if "slots" not in t:
+                    t["slots"] = torch.arange(self.key.shape[2], device=self.position.device)
+                if key not in masks:
+                    masks[key] = torch.empty((self.seqlen.shape[0], 1, seq, self.key.shape[2]), device=self.position.device, dtype=dtype)
+        self.mask(seq, out=masks[key])
+        t["mask_step"] = (t["step"], dtype)
+
+    def get_mask(self, seq, dtype):
+        return self.tracker["masks"][(seq, dtype)]
 
 
 class Int8FixedKVCache(FixedKVState):
@@ -224,6 +433,10 @@ class KVCacheModel(nn.Module):
     def restore_state(self, state):
         for cache, saved in zip(self.caches + self.extra_caches, state, strict=True):
             cache.restore_state(saved)
+
+    def set_verification_tree(self, tree):
+        for cache in self.caches:
+            cache.set_verification_tree(tree)
 
 @dataclass
 class Llama2Config:
@@ -884,6 +1097,11 @@ class MLP(nn.Module):
             self.merged_input_act = None
 
     def forward(self, x, norm=None):
+        if not self.merged_mlp and norm is None:
+            shared_gu = comfy.ops.g32_linear_group_forward(x, (self.gate_proj, self.up_proj))
+            if shared_gu is not None:
+                gate_out, up_out = shared_gu
+                return self.down_proj(self.activation(gate_out) * up_out)
         # norm: the block's pre-norm, folded into the merged projection's input quantizer where supported
         gate_up = self.gate_up_proj if self.merged_mlp else self.combined_gate_up
         if norm is not None:
@@ -1119,6 +1337,7 @@ class Llama2_(nn.Module):
 
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
+            comfy.model_prefetch.prefetch_ring_begin(self.layers, x.device, seq_len, past_key_values)
             if decode_buffers is None:
                 x = x.clone()
             else:
@@ -1196,6 +1415,8 @@ class Llama2_(nn.Module):
             prefetch_queue, x.device, None,
             malloc_scope="block"
         )
+        if enable_graph:
+            comfy.model_prefetch.prefetch_ring_end(x.device)
 
         if only_layers is not None and (i + 1) in only_layers:  # explicit layer taps read the raw last layer output
             all_intermediate.append(x.unsqueeze(1).clone())
@@ -1266,7 +1487,16 @@ def penalty_active(repetition_penalty, presence_penalty):
     return repetition_penalty != 1.0 or (presence_penalty is not None and presence_penalty != 0.0)
 
 
+def validate_repetition_penalty(repetition_penalty):
+    if isinstance(repetition_penalty, bool) or not math.isfinite(float(repetition_penalty)) or float(repetition_penalty) <= 0.0:
+        raise ValueError(
+            f"repetition_penalty must be a finite number > 0 (use 1.0 to disable), got {repetition_penalty!r}"
+        )
+    return float(repetition_penalty)
+
+
 def apply_penalty(logits, repetition_penalty, presence_penalty):
+    repetition_penalty = validate_repetition_penalty(repetition_penalty)
     if repetition_penalty != 1.0:
         logits = torch.where(logits < 0, logits * repetition_penalty, logits / repetition_penalty)
     if presence_penalty is not None and presence_penalty != 0.0:
@@ -1281,22 +1511,27 @@ def generate_dtype(device):
 
 class BaseGenerate:
     def logits(self, x):
-        input = x[:, -1:]
+        return self._logits(x[:, -1:])
+
+    def _logits(self, input):
         if hasattr(self.model, "lm_head"):
             module = self.model.lm_head
         else:
             module = self.model.embed_tokens
 
         if not module.comfy_cast_weights:
-            return torch.nn.functional.linear(input, module.weight.to(x), None)
+            return torch.nn.functional.linear(input, module.weight.to(input), None)
         with comfy.ops.CastBiasWeightContext(module, input, offloadable=True) as (weight, _bias):
             return torch.nn.functional.linear(input, weight, None)
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
-    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
-        return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+    def prefill(self, embeds, past_key_values, position_ids=None, intermediate_tail=None, **kwargs):
+        x, intermediate, caches = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+        if intermediate is not None and intermediate_tail is not None and intermediate.shape[2] > intermediate_tail:
+            intermediate = intermediate[:, :, -intermediate_tail:].clone()
+        return x, intermediate, caches
 
     def cache_capacity(self, needed, state):
         """The cache length for a generation that needs this many tokens on top of the state's."""
@@ -1328,10 +1563,19 @@ class BaseGenerate:
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
+        repetition_penalty = validate_repetition_penalty(repetition_penalty)
         state = {} if model_state is None else model_state.metadata
+        validate_state_fn = getattr(self, "validate_model_state_compatibility", None)
+        if callable(validate_state_fn) and state:
+            validate_state_fn(state, execution_dtype=execution_dtype)
         max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
         initial_tokens = state.get("penalty_tokens", initial_tokens)
-        generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
+        if do_sample:
+            generator = torch.Generator(device=device)
+            if seed is not None:
+                generator.manual_seed(int(seed))
+        else:
+            generator = None
         cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
         if isinstance(cache, KVCacheModel):
             cache = cache.load(model_state, device)
@@ -1359,6 +1603,8 @@ class BaseGenerate:
         penalty_mask = None
 
         current_input_ids = initial_input_ids
+        last_host_token_id = None
+        accepts_host_token_id = bool(getattr(self.model, "_accepts_host_token_id", False))
         try:
             for step in tqdm(range(max_length), desc="Generating tokens"):
                 if step > 0:
@@ -1374,6 +1620,8 @@ class BaseGenerate:
 
                 # DeepStack visual features are injected on the prefill only; gemma4's forward lacks these kwargs.
                 extra = {}
+                if step > 0 and accepts_host_token_id and last_host_token_id is not None:
+                    extra["host_token_ids"] = [last_host_token_id]
                 if decode_buffers is not None:
                     extra["decode_buffers"] = decode_buffers
                     if rope is not None and step > 0:
@@ -1402,6 +1650,7 @@ class BaseGenerate:
                     comfy.model_prefetch.malloc_graph_end()
 
                 token_id = decode_tokens[0].item()
+                last_host_token_id = token_id
                 generated_token_ids.append(token_id)
                 report_generated_tokens(generated_token_ids)
 
